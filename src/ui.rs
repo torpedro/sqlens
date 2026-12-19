@@ -583,8 +583,8 @@ pub fn mouse(app: &mut App, hits: &HitMap, event: MouseEvent) -> anyhow::Result<
     } else if hits.grid.contains(position) && !app.loading {
         app.focus = Focus::Grid;
         match event.kind {
-            MouseEventKind::ScrollUp => app.move_cell(-3, 0),
-            MouseEventKind::ScrollDown => app.move_cell(3, 0),
+            MouseEventKind::ScrollUp => app.scroll(-3)?,
+            MouseEventKind::ScrollDown => app.scroll(3)?,
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some((_, _, col)) = hits
                     .columns

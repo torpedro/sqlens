@@ -98,6 +98,10 @@ pub struct App {
     pub worker: Worker,
     pending: Option<u64>,
     retry_input: Option<Input>,
+    // A failed refit is not retried until another request runs, so a broken
+    // query cannot resubmit on every frame.
+    fitting: bool,
+    fit_failed: bool,
 }
 
 impl App {
@@ -126,6 +130,8 @@ impl App {
             worker,
             pending: None,
             retry_input: None,
+            fitting: false,
+            fit_failed: false,
         };
         if !app.tables.is_empty() {
             app.select_table(0)?;
@@ -139,6 +145,8 @@ impl App {
         self.loading = true;
         self.error = None;
         self.retry_input = None;
+        self.fitting = false;
+        self.fit_failed = false;
         Ok(())
     }
 
@@ -164,7 +172,7 @@ impl App {
     pub fn fit_page(&mut self, rows: usize) -> Result<bool> {
         self.page_size = rows.max(1);
         // Let pending filters/expressions finish before resizing their results.
-        if self.loading || self.error.is_some() {
+        if self.loading || self.fit_failed {
             return Ok(false);
         }
         let Some(page) = &self.page else {
@@ -179,7 +187,11 @@ impl App {
         query.page = selected / self.page_size;
         self.row = selected % self.page_size;
         *self.grid.offset_mut() = 0;
+        // Keep showing the error of the request that failed before the resize.
+        let error = self.error.take();
         self.submit(query, None)?;
+        self.error = error;
+        self.fitting = true;
         Ok(true)
     }
 
@@ -206,7 +218,12 @@ impl App {
                 }
                 Err(error) => {
                     self.error = Some(format!("{error:#}"));
-                    self.input = self.retry_input.take();
+                    // A refit keeps any reopened input; it never had one of its own.
+                    if self.fitting {
+                        self.fit_failed = true;
+                    } else {
+                        self.input = self.retry_input.take();
+                    }
                     if let Some(page) = &self.page {
                         self.query = Some(page.query.clone());
                     }
@@ -275,6 +292,37 @@ impl App {
         self.col = self.col.saturating_add_signed(cols);
         self.clamp_selection();
         self.detail_scroll = (0, 0);
+    }
+
+    /// Move to the next or previous page, selecting `row` once it loads.
+    fn turn_page(&mut self, forward: bool, row: usize) -> Result<()> {
+        if let (Some(mut q), Some(page)) = (self.query.clone(), &self.page) {
+            let next = if forward {
+                (q.page + 1).min(page.total.saturating_sub(1) / q.page_size)
+            } else {
+                q.page.saturating_sub(1)
+            };
+            if next != q.page {
+                q.page = next;
+                self.row = row;
+                self.submit(q, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wheel scrolling continues onto adjacent pages at the edges of this one.
+    pub fn scroll(&mut self, rows: isize) -> Result<()> {
+        let len = self.page.as_ref().map_or(0, |p| p.rows.len());
+        if rows < 0 && self.row == 0 {
+            let last = self.query.as_ref().map_or(0, |q| q.page_size - 1);
+            self.turn_page(false, last)
+        } else if rows > 0 && self.row + 1 >= len {
+            self.turn_page(true, 0)
+        } else {
+            self.move_cell(rows, 0);
+            Ok(())
+        }
     }
 
     pub fn sort(&mut self, descending: bool) -> Result<()> {
@@ -518,20 +566,8 @@ impl App {
                     self.submit(q, None)?;
                 }
             }
-            KeyCode::PageDown | KeyCode::PageUp | KeyCode::Char('n' | 'p') => {
-                if let (Some(mut q), Some(page)) = (self.query.clone(), &self.page) {
-                    let next = if matches!(key.code, KeyCode::PageDown | KeyCode::Char('n')) {
-                        (q.page + 1).min(page.total.saturating_sub(1) / q.page_size)
-                    } else {
-                        q.page.saturating_sub(1)
-                    };
-                    if next != q.page {
-                        q.page = next;
-                        self.row = 0;
-                        self.submit(q, None)?;
-                    }
-                }
-            }
+            KeyCode::PageDown | KeyCode::Char('n') => self.turn_page(true, 0)?,
+            KeyCode::PageUp | KeyCode::Char('p') => self.turn_page(false, 0)?,
             _ => {}
         }
         Ok(None)
@@ -609,6 +645,76 @@ mod tests {
         settle(&mut app);
         assert_eq!(app.query.as_ref().unwrap().page_size, 8);
         assert_eq!(app.query.as_ref().unwrap().expressions[0].label, "next_id");
+    }
+
+    #[test]
+    fn resize_refits_after_failed_expression_and_keeps_error() {
+        let mut app = fixture();
+        app.focus = Focus::Grid;
+        press(&mut app, KeyCode::Char('+'));
+        app.input.as_mut().unwrap().insert("id,name");
+        press(&mut app, KeyCode::Enter);
+        while app.loading {
+            app.poll();
+            std::thread::yield_now();
+        }
+        assert!(app.error.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.fit_page(8).unwrap());
+        assert!(app.error.is_some());
+        while app.loading {
+            app.poll();
+            std::thread::yield_now();
+        }
+        assert_eq!(app.page.as_ref().unwrap().query.page_size, 8);
+        assert!(app.error.is_some());
+    }
+
+    #[test]
+    fn failed_refit_is_not_retried_every_frame() {
+        let mut app = fixture();
+        app.query.as_mut().unwrap().table = "missing".into();
+        app.page.as_mut().unwrap().query.table = "missing".into();
+        assert!(app.fit_page(8).unwrap());
+        while app.loading {
+            app.poll();
+            std::thread::yield_now();
+        }
+        assert!(app.error.is_some());
+        assert!(!app.fit_page(8).unwrap());
+    }
+
+    #[test]
+    fn wheel_scrolls_across_page_edges() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<25) INSERT INTO t SELECT x FROM n;").unwrap();
+        let mut app = App::new(vec!["t".into()], Worker::new(conn).unwrap()).unwrap();
+        settle(&mut app);
+        app.fit_page(10).unwrap();
+        settle(&mut app);
+        app.scroll(-3).unwrap();
+        assert!(!app.loading);
+        app.scroll(3).unwrap();
+        assert_eq!(app.cell(), Some(&Value::Integer(4)));
+        app.scroll(9).unwrap();
+        assert_eq!(app.cell(), Some(&Value::Integer(10)));
+        app.scroll(3).unwrap();
+        settle(&mut app);
+        assert_eq!(app.cell(), Some(&Value::Integer(11)));
+        app.scroll(-3).unwrap();
+        settle(&mut app);
+        assert_eq!(app.cell(), Some(&Value::Integer(10)));
+        // A long scroll reaches the bottom of this page before turning it.
+        app.scroll(30).unwrap();
+        settle(&mut app);
+        app.scroll(30).unwrap();
+        assert_eq!(app.cell(), Some(&Value::Integer(20)));
+        app.scroll(30).unwrap();
+        settle(&mut app);
+        assert_eq!(app.query.as_ref().unwrap().page, 2);
+        app.scroll(30).unwrap();
+        app.scroll(30).unwrap();
+        assert!(!app.loading);
     }
 
     #[test]

@@ -66,7 +66,10 @@ impl Value {
         match self {
             Self::Null => "NULL".into(),
             Self::Integer(n) => n.to_string(),
-            Self::Real(n) => n.to_string(),
+            // Debug keeps the decimal point and uses exponents for extreme
+            // magnitudes; SQLite spells infinities Inf and -Inf.
+            Self::Real(n) if n.is_infinite() => if *n > 0.0 { "Inf" } else { "-Inf" }.into(),
+            Self::Real(n) => format!("{n:?}"),
             Self::Text(s) => s.clone(),
             Self::Blob(bytes) => {
                 let mut s = String::from("X'");
@@ -468,6 +471,14 @@ mod tests {
         assert!(page.schema[2].generated);
         assert_eq!(page.rows[0][2], Value::Integer(2));
         assert_eq!(page.rows[2][1], Value::Null);
+    }
+
+    #[test]
+    fn reals_stay_distinguishable_and_compact() {
+        assert_eq!(Value::Real(1.0).text(), "1.0");
+        assert_eq!(Value::Real(0.1).text(), "0.1");
+        assert_eq!(Value::Real(1e300).text(), "1e300");
+        assert_eq!(Value::Real(f64::NEG_INFINITY).text(), "-Inf");
     }
 
     #[test]
