@@ -175,3 +175,33 @@ requests, keyboard state, Unicode input, and rendering at different terminal siz
 The Python/Textual implementation was replaced in version 0.2.0 and remains
 available in Git history. A screenshot of the current Rust interface is available
 in `docs/assets/screenshot-1.png` and on the documentation page.
+
+## Releasing
+
+Maintainers need Bash, Python 3.9+ (standard library only), Git, Rust with
+rustfmt and Clippy, and crates.io credentials for publishing. Authenticate
+the optional GitHub CLI (`gh auth login`) to create a GitHub Release.
+Start with a clean, full checkout of `main` matching `origin/main` and fetch
+tags first (`git fetch origin --tags`).
+
+```console
+./scripts/make_release.sh patch --dry-run
+./scripts/make_release.sh patch
+```
+
+Omit the version for an interactive menu, or specify `minor`, `major`, or an
+explicit higher version such as `0.3.0-rc.1`. Build metadata is not supported.
+The helper checks remote tags and crates.io, generates notes from commits
+since the last release tag, and runs formatting, Clippy, tests and a package
+dry run in a temporary clone. Preview mode needs network access but leaves
+the checkout and remotes unchanged.
+
+Review the diff before confirming the commit. The helper asks separately
+before pushing main, publishing to crates.io, creating and pushing the tag,
+and creating a GitHub Release. Published versions cannot be replaced.
+
+If interrupted after committing, leave the release commit at HEAD and run
+`./scripts/make_release.sh --resume`. The helper repeats verification,
+checks the published crate's Git revision before skipping an upload, and
+reuses matching tags. If publication timed out, wait for crates.io to show
+the version before resuming.
