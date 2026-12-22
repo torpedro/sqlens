@@ -200,12 +200,15 @@ since the last release tag, and runs formatting, Clippy, tests and a package
 dry run in a temporary clone. Preview mode needs network access but leaves
 the checkout and remotes unchanged.
 
-Review the diff before confirming the commit. The helper asks separately
-before pushing main, publishing to crates.io, creating the tag, and pushing
-the tag. Published versions cannot be replaced.
+Review the diff and release plan after verification. One confirmation
+authorizes the version commit, push to main, publication to crates.io, and
+creation and push of the Git tag. The diff includes any `## Unreleased`
+entries moved into the new release in `CHANGELOG.md`. Published versions
+cannot be replaced. Dry runs show the plan without asking for confirmation.
 
 If interrupted after committing, leave the release commit at HEAD and run
 `./scripts/make_release.sh --resume`. The helper repeats verification,
 checks the published crate's Git revision before skipping an upload, and
-reuses matching tags. If publication timed out, wait for crates.io to show
+reuses matching tags. It asks once for the remaining actions, or exits
+without prompting if complete. If publication timed out, wait for crates.io to show
 the version before resuming.

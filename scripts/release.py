@@ -160,7 +160,7 @@ def notes(base):
     return git("log", "--no-merges", "--format=- %s (%h)", span) or "Maintenance release."
 
 
-def prepare(root, current, target, dry_run):
+def prepare(root, current, target):
     manifest = root / "Cargo.toml"
     content, count = re.subn(
         rf'(?m)^version = "{re.escape(current)}"$', f'version = "{target}"',
@@ -170,9 +170,8 @@ def prepare(root, current, target, dry_run):
     changelog = root / "CHANGELOG.md"
     heading = "## Unreleased\n"
     if changelog.exists() and heading in changelog.read_text():
-        if dry_run or confirm("Move Unreleased entries into this release?"):
-            section = f"{heading}\n## {target} - {datetime.date.today()}\n"
-            changelog.write_text(changelog.read_text().replace(heading, section, 1))
+        section = f"{heading}\n## {target} - {datetime.date.today()}\n"
+        changelog.write_text(changelog.read_text().replace(heading, section, 1))
     run("cargo", "check", "--quiet", cwd=root)
     require(manifest_version(root) == target, "Version update failed.")
 
@@ -259,7 +258,7 @@ def release(args, commit, env):
             ".", directory)
         require(git("rev-parse", "HEAD", cwd=root) == commit, "Source changed during clone.")
         if not args.resume:
-            prepare(root, current, target, args.dry_run)
+            prepare(root, current, target)
         verify(root, args.resume)
         changes = set(git("diff", "HEAD", "--name-only", cwd=root).splitlines())
         require(changes <= files and (not changes if args.resume else "Cargo.toml" in changes),
@@ -271,18 +270,35 @@ def release(args, commit, env):
         if patch:
             print(patch.decode())
 
+    push_main = not args.resume or remote != commit
+    actions = []
+    if not args.resume:
+        actions.append(f"Commit {current} -> {target} ({', '.join(sorted(changes))})")
+    if push_main:
+        actions.append("Push release commit to origin/main")
+    if not uploaded:
+        actions.append(f"Publish {title} to crates.io (irreversible)")
+    if not remote_tag:
+        if not local_tag:
+            actions.append(f"Create annotated tag {tag}")
+        actions.append(f"Push {tag} to origin")
+
+    print(f"\n{title} | main | {tag}")
+    print("Passed: formatting, Clippy, tests, package verification.")
+    for index, action in enumerate(actions, 1):
+        print(f"  {index}. {action}")
+    if not actions:
+        print("Release already complete.")
+        return
     if args.dry_run:
         print("Dry run complete. No checkout changes, pushes, uploads or tags.")
-        if not uploaded:
-            print(f"Plan: push main if needed, publish {title}, then tag {tag}.")
-        else:
-            print(f"{title} already published. Remote tag present: {remote_tag}.")
+        return
+    if not confirm("Proceed with release?"):
+        print("Release cancelled. No changes made.")
         return
 
     step(7, "Release commit and crates.io")
     if not args.resume:
-        if not confirm(f"Commit as '{title}'?"):
-            return
         check_tree(commit)
         run("git", "apply", "--index", "-", input=patch)
         run("git", "commit", "--only", "-m", title, "--", *sorted(changes))
@@ -291,15 +307,11 @@ def release(args, commit, env):
     check_tree(commit)
     require(git("rev-parse", "HEAD^{tree}") == verified_tree,
             "Commit differs from verified source. Inspect changes before resuming.")
-    if remote_main(env) != commit:
-        if not confirm("Push release commit to origin/main?"):
-            return
+    if push_main and remote_main(env) != commit:
         require(remote_main(env) == base, "Remote main changed; stopping.")
         run("git", "push", "--no-follow-tags", "origin", f"{commit}:refs/heads/main", env=env)
     require(remote_main(env) == commit, "Release commit is not on origin/main.")
     if not uploaded:
-        if not confirm(f"Publish {title} to crates.io? This version cannot be replaced."):
-            return
         check_tree(commit)
         require(remote_main(env) == commit, "Remote main changed; stopping.")
         check_tags(tag, commit, False, env)
@@ -309,14 +321,12 @@ def release(args, commit, env):
 
     step(8, "Git tag")
     check_tree(commit)
-    local_tag, remote_tag = check_tags(tag, commit, True, env)
-    if not remote_tag:
-        if not local_tag:
-            if not confirm(f"Create annotated tag {tag}?"):
-                return
+    local_now, remote_now = check_tags(tag, commit, True, env)
+    if not remote_now:
+        require(not remote_tag and (local_now or not local_tag),
+                "Tag disappeared after verification; stopping.")
+        if not local_now:
             run("git", "tag", "-a", tag, commit, "-m", title)
-        if not confirm(f"Push {tag} to origin?"):
-            return
         run("git", "push", "--no-follow-tags", "origin", f"refs/tags/{tag}", env=env)
     print(f"Published {title}: https://crates.io/crates/sqlens/{target}\n"
           f"Source: {tag} at {commit[:12]}")
