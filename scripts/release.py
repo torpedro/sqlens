@@ -1,12 +1,13 @@
 """Interactive release helper. Run through make_release.sh from the checkout."""
 
 import argparse
+from contextlib import contextmanager
 import datetime
 import io
 import json
+import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -90,15 +91,38 @@ def check_tree(commit):
     require(not git("status", "--porcelain"), "Commit or stash all changes first.")
 
 
-def remote_main():
-    return git("ls-remote", "--exit-code", "origin", "refs/heads/main").split()[0]
+@contextmanager
+def remote_session():
+    # Respect custom transports and keep the socket out of Cargo's environment.
+    if (os.name != "posix" or any(key in os.environ for key in
+            ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT")) or
+            subprocess.run(["git", "config", "--get", "core.sshCommand"],
+                           stdout=subprocess.DEVNULL).returncode != 1):
+        yield None
+        return
+
+    # Keep Unix socket paths short, including on macOS. %C separates destinations.
+    with tempfile.TemporaryDirectory(prefix="sqlens-ssh-", dir="/tmp") as directory:
+        command = (f"ssh -o ControlMaster=auto -o ControlPath={directory}/%C "
+                   "-o ControlPersist=15m -o ServerAliveInterval=30")
+        try:
+            yield dict(os.environ, GIT_SSH_COMMAND=command)
+        finally:
+            for socket in Path(directory).iterdir():
+                if socket.is_socket():
+                    subprocess.run(["ssh", "-S", str(socket), "-O", "exit", "localhost"],
+                                   stderr=subprocess.DEVNULL)
 
 
-def check_tags(tag, commit, resume):
+def remote_main(env):
+    return git("ls-remote", "--exit-code", "origin", "refs/heads/main", env=env).split()[0]
+
+
+def check_tags(tag, commit, resume, env):
     ref = f"refs/tags/{tag}"
     local = git("tag", "--list", tag)
     remote = dict(line.split()[::-1] for line in
-                  git("ls-remote", "origin", ref, ref + "^{}").splitlines())
+                  git("ls-remote", "origin", ref, ref + "^{}", env=env).splitlines())
     if local:
         require(resume and git("rev-parse", ref + "^{}") == commit,
                 f"Conflicting local tag {tag}.")
@@ -166,6 +190,28 @@ def verify(root, resume):
         *([] if resume else ["--allow-dirty"]), cwd=root)
 
 
+def publish():
+    command = ["cargo", "publish", "--locked", "--registry", "crates-io"]
+    auth_error = False
+    with subprocess.Popen(command, stderr=subprocess.PIPE, text=True, errors="replace") as cargo:
+        for line in cargo.stderr:
+            sys.stderr.write(line)
+            if re.search(r"authentication failed|no token found|status 40[13]\b", line, re.I):
+                auth_error = True
+    if cargo.returncode and auth_error:
+        sys.exit(
+            "\nRelease stopped: check your crates.io credentials and publishing permissions.\n"
+            "Create a token allowed to publish updates to sqlens at https://crates.io/settings/tokens\n"
+            "Then run these commands, pasting the token only at Cargo's login prompt:\n\n"
+            "  unset CARGO_REGISTRY_TOKEN\n"
+            "  cargo login --registry crates-io\n"
+            "  ./scripts/make_release.sh --resume\n\n"
+            "Keep the release commit at HEAD. Do not bump the version again."
+        )
+    if cargo.returncode:
+        raise subprocess.CalledProcessError(cargo.returncode, command)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="./scripts/make_release.sh", description=__doc__)
     parser.add_argument("bump", nargs="?", help="patch, minor, major, or a version")
@@ -178,7 +224,12 @@ def main():
     step(1, "Checking repository")
     commit = git("rev-parse", "HEAD")
     check_tree(commit)
-    remote = remote_main()
+    with remote_session() as env:
+        release(args, commit, env)
+
+
+def release(args, commit, env):
+    remote = remote_main(env)
     base = git("rev-parse", "HEAD^") if args.resume else commit
     require(remote in (base, commit), "Synchronize main with origin/main first.")
     require(git("rev-parse", "--is-shallow-repository") == "false", "Fetch full history first.")
@@ -196,7 +247,7 @@ def main():
         require(git("log", "-1", "--format=%s") == title and
                 "Cargo.toml" in changed and changed <= files,
                 f"Expected a release commit named '{title}' at HEAD.")
-    local_tag, remote_tag = check_tags(tag, commit, args.resume)
+    local_tag, remote_tag = check_tags(tag, commit, args.resume, env)
     uploaded = published(target, commit, args.resume)
     require(uploaded or not (local_tag or remote_tag), "Tag exists without a published crate.")
     body = notes(base)
@@ -226,7 +277,6 @@ def main():
             print(f"Plan: push main if needed, publish {title}, then tag {tag}.")
         else:
             print(f"{title} already published. Remote tag present: {remote_tag}.")
-        print("Optional final step: create a GitHub Release.")
         return
 
     step(7, "Release commit and crates.io")
@@ -241,25 +291,25 @@ def main():
     check_tree(commit)
     require(git("rev-parse", "HEAD^{tree}") == verified_tree,
             "Commit differs from verified source. Inspect changes before resuming.")
-    if remote_main() != commit:
+    if remote_main(env) != commit:
         if not confirm("Push release commit to origin/main?"):
             return
-        require(remote_main() == base, "Remote main changed; stopping.")
-        run("git", "push", "--no-follow-tags", "origin", f"{commit}:refs/heads/main")
-    require(remote_main() == commit, "Release commit is not on origin/main.")
+        require(remote_main(env) == base, "Remote main changed; stopping.")
+        run("git", "push", "--no-follow-tags", "origin", f"{commit}:refs/heads/main", env=env)
+    require(remote_main(env) == commit, "Release commit is not on origin/main.")
     if not uploaded:
         if not confirm(f"Publish {title} to crates.io? This version cannot be replaced."):
             return
         check_tree(commit)
-        require(remote_main() == commit, "Remote main changed; stopping.")
-        check_tags(tag, commit, False)
-        run("cargo", "publish", "--locked", "--registry", "crates-io")
+        require(remote_main(env) == commit, "Remote main changed; stopping.")
+        check_tags(tag, commit, False, env)
+        publish()
     else:
         print("Published crate matches HEAD; skipping upload.")
 
-    step(8, "Tag and GitHub Release")
+    step(8, "Git tag")
     check_tree(commit)
-    local_tag, remote_tag = check_tags(tag, commit, True)
+    local_tag, remote_tag = check_tags(tag, commit, True, env)
     if not remote_tag:
         if not local_tag:
             if not confirm(f"Create annotated tag {tag}?"):
@@ -267,18 +317,9 @@ def main():
             run("git", "tag", "-a", tag, commit, "-m", title)
         if not confirm(f"Push {tag} to origin?"):
             return
-        run("git", "push", "--no-follow-tags", "origin", f"refs/tags/{tag}")
+        run("git", "push", "--no-follow-tags", "origin", f"refs/tags/{tag}", env=env)
     print(f"Published {title}: https://crates.io/crates/sqlens/{target}\n"
           f"Source: {tag} at {commit[:12]}")
-    if not shutil.which("gh"):
-        print("GitHub Release skipped. Install and authenticate gh, then use --resume.")
-    elif subprocess.run(["gh", "release", "view", tag], stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL).returncode == 0:
-        print("GitHub Release already exists.")
-    elif confirm(f"Create GitHub Release {tag} with the notes above?"):
-        run("gh", "release", "create", tag, "--verify-tag", "--title", title,
-            "--notes-file", "-", *([] if "-" not in target else ["--prerelease"]),
-            input=body, text=True)
 
 
 if __name__ == "__main__":
