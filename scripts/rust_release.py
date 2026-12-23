@@ -15,6 +15,9 @@ import tempfile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+# The crate this script releases; everything else in the file is shared between projects.
+NAME = "sqlens"
+
 
 def require(condition, message):
     if not condition:
@@ -81,7 +84,7 @@ def manifest_version(cwd="."):
     data = subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=cwd)
     package, = json.loads(data)["packages"]
-    require(package["name"] == "sqlens", "Expected the sqlens crate.")
+    require(package["name"] == NAME, f"Expected the {NAME} crate.")
     return package["version"]
 
 
@@ -102,7 +105,7 @@ def remote_session():
         return
 
     # Keep Unix socket paths short, including on macOS. %C separates destinations.
-    with tempfile.TemporaryDirectory(prefix="sqlens-ssh-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix=f"{NAME}-ssh-", dir="/tmp") as directory:
         command = (f"ssh -o ControlMaster=auto -o ControlPath={directory}/%C "
                    "-o ControlPersist=15m -o ServerAliveInterval=30")
         try:
@@ -133,8 +136,8 @@ def check_tags(tag, commit, resume, env):
 
 
 def published(version, commit, resume):
-    url = f"https://crates.io/api/v1/crates/sqlens/{version}"
-    request = Request(url, headers={"User-Agent": "sqlens-release (github.com/torpedro/sqlens)"})
+    url = f"https://crates.io/api/v1/crates/{NAME}/{version}"
+    request = Request(url, headers={"User-Agent": f"{NAME}-release (github.com/torpedro/{NAME})"})
     try:
         with urlopen(request, timeout=30) as response:
             json.load(response)
@@ -142,10 +145,10 @@ def published(version, commit, resume):
         if error.code == 404:
             return False
         raise
-    require(resume, f"sqlens {version} is already published.")
+    require(resume, f"{NAME} {version} is already published.")
     # A matching version alone is not proof that we published this commit.
-    archive = f"sqlens-{version}"
-    with urlopen(f"https://static.crates.io/crates/sqlens/{archive}.crate", timeout=30) as response:
+    archive = f"{NAME}-{version}"
+    with urlopen(f"https://static.crates.io/crates/{NAME}/{archive}.crate", timeout=30) as response:
         with tarfile.open(fileobj=io.BytesIO(response.read()), mode="r:gz") as package:
             info = json.load(package.extractfile(f"{archive}/.cargo_vcs_info.json"))["git"]
     require(info["sha1"] == commit and not info.get("dirty"),
@@ -172,21 +175,28 @@ def prepare(root, current, target):
     if changelog.exists() and heading in changelog.read_text():
         section = f"{heading}\n## {target} - {datetime.date.today()}\n"
         changelog.write_text(changelog.read_text().replace(heading, section, 1))
-    run("cargo", "check", "--quiet", cwd=root)
+    run("cargo", "check", "--quiet", cwd=root, env=verification_environment(root))
     require(manifest_version(root) == target, "Version update failed.")
 
 
+def verification_environment(root):
+    # Package verification must not overwrite the checkout's development binary,
+    # even when the caller normally shares a CARGO_TARGET_DIR across projects.
+    return dict(os.environ, CARGO_TARGET_DIR=str(root / "target"))
+
+
 def verify(root, resume):
+    env = verification_environment(root)
     step(3, "Formatting")
-    run("cargo", "fmt", "--all", "--check", cwd=root)
+    run("cargo", "fmt", "--all", "--check", cwd=root, env=env)
     step(4, "Clippy")
-    run("cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings", cwd=root)
+    run("cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings", cwd=root, env=env)
     step(5, "Tests")
-    run("cargo", "test", "--locked", "--all-targets", cwd=root)
+    run("cargo", "test", "--locked", "--all-targets", cwd=root, env=env)
     step(6, "Package verification")
     # Only the disposable clone may contain an uncommitted version bump.
     run("cargo", "publish", "--dry-run", "--locked", "--registry", "crates-io",
-        *([] if resume else ["--allow-dirty"]), cwd=root)
+        *([] if resume else ["--allow-dirty"]), cwd=root, env=env)
 
 
 def publish():
@@ -200,7 +210,7 @@ def publish():
     if cargo.returncode and auth_error:
         sys.exit(
             "\nRelease stopped: check your crates.io credentials and publishing permissions.\n"
-            "Create a token allowed to publish updates to sqlens at https://crates.io/settings/tokens\n"
+            f"Create a token allowed to publish updates to {NAME} at https://crates.io/settings/tokens\n"
             "Then run these commands, pasting the token only at Cargo's login prompt:\n\n"
             "  unset CARGO_REGISTRY_TOKEN\n"
             "  cargo login --registry crates-io\n"
@@ -238,7 +248,7 @@ def release(args, commit, env):
     print(f"Current version: {current}")
     target = current if args.resume else choose(current, args.bump)
     tag = f"v{target}"
-    title = f"sqlens {target}"
+    title = f"{NAME} {target}"
     files = {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"}
     if args.resume:
         version_key(target)
@@ -252,7 +262,7 @@ def release(args, commit, env):
     body = notes(base)
     print(f"\n{title} ({tag}, main)\n\n{body}", flush=True)
 
-    with tempfile.TemporaryDirectory(prefix="sqlens-release-") as directory:
+    with tempfile.TemporaryDirectory(prefix=f"{NAME}-release-") as directory:
         root = Path(directory)
         run("git", "clone", "--quiet", "--no-local", "--single-branch", "--branch", "main",
             ".", directory)
@@ -328,7 +338,7 @@ def release(args, commit, env):
         if not local_now:
             run("git", "tag", "-a", tag, commit, "-m", title)
         run("git", "push", "--no-follow-tags", "origin", f"refs/tags/{tag}", env=env)
-    print(f"Published {title}: https://crates.io/crates/sqlens/{target}\n"
+    print(f"Published {title}: https://crates.io/crates/{NAME}/{target}\n"
           f"Source: {tag} at {commit[:12]}")
 
 
