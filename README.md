@@ -189,8 +189,8 @@ After 15 minutes idle or a disconnect, SSH may prompt again. Custom SSH
 commands and crates.io authentication are unchanged.
 
 ```console
-./scripts/make_release.sh patch --dry-run
-./scripts/make_release.sh patch
+./release/make_release.py patch --dry-run
+./release/make_release.py patch
 ```
 
 Omit the version for an interactive menu, or specify `minor`, `major`, or an
@@ -207,7 +207,7 @@ entries moved into the new release in `CHANGELOG.md`. Published versions
 cannot be replaced. Dry runs show the plan without asking for confirmation.
 
 If interrupted after committing, leave the release commit at HEAD and run
-`./scripts/make_release.sh --resume`. The helper repeats verification,
+`./release/make_release.py --resume`. The helper repeats verification,
 checks the published crate's Git revision before skipping an upload, and
 reuses matching tags. It asks once for the remaining actions, or exits
 without prompting if complete. If publication timed out, wait for crates.io to show
